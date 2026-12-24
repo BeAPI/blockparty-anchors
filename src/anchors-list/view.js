@@ -1,7 +1,8 @@
 /**
  * Frontend behavior for the Anchors List block.
  *
- * - Tracks which page section is in view (IntersectionObserver).
+ * - Tracks which page section is in view: the active anchor is the last one
+ *   whose top has crossed a reference line near the top of the viewport.
  * - Toggles an `is-active` class on the matching list item and link.
  * - Smooth-scrolls to the target on click and updates the URL hash.
  * - Syncs the active item from the current hash on load.
@@ -12,6 +13,23 @@ const BLOCK_SELECTOR = '.wp-block-blockparty-anchors-list';
 const ITEM_SELECTOR = '.wp-block-blockparty-anchors-list__item';
 const LINK_SELECTOR = '.wp-block-blockparty-anchors-list__link[href^="#"]';
 const ACTIVE_CLASS = 'is-active';
+
+/**
+ * Extra distance below a target's reference line, in pixels, that still
+ * counts as "reached". Absorbs sub-pixel rounding after a smooth scroll.
+ */
+const ACTIVATION_TOLERANCE = 8;
+
+/**
+ * Delay without scroll events after which a click-triggered smooth scroll is
+ * considered finished, for browsers without the `scrollend` event.
+ */
+const SCROLL_IDLE_DELAY = 150;
+
+/**
+ * Longest time the active link stays locked on the clicked target.
+ */
+const CLICK_LOCK_MAX_DURATION = 2000;
 
 /**
  * Resolve hash targets for every in-page link in a list.
@@ -80,17 +98,19 @@ const scrollLinkIntoListView = ( link ) => {
  *
  * @param {HTMLElement}                  list     List root.
  * @param {NodeList|HTMLAnchorElement[]} links    All list links.
- * @param {string}                       activeId Active target id.
+ * @param {string|null}                  activeId Active target id, or null to clear every link.
  */
 const updateActiveLink = ( list, links, activeId ) => {
-	if ( list.dataset.activeAnchor === activeId ) {
+	const currentId = list.dataset.activeAnchor || null;
+
+	if ( currentId === activeId ) {
 		return;
 	}
 
 	links.forEach( ( link ) => {
 		const linkTarget = ( link.getAttribute( 'href' ) || '' ).slice( 1 );
 		const parentItem = link.closest( ITEM_SELECTOR );
-		const isActive = linkTarget === activeId;
+		const isActive = null !== activeId && linkTarget === activeId;
 
 		link.classList.toggle( ACTIVE_CLASS, isActive );
 
@@ -106,26 +126,95 @@ const updateActiveLink = ( list, links, activeId ) => {
 		}
 	} );
 
-	list.dataset.activeAnchor = activeId;
+	if ( null === activeId ) {
+		delete list.dataset.activeAnchor;
+	} else {
+		list.dataset.activeAnchor = activeId;
+	}
 };
 
 /**
- * Pick the active target among currently intersecting sections.
- * Prefers the last intersecting target in document order (closest to the spy band).
+ * Read a CSS length in pixels, defaulting to 0 (for `auto` or invalid values).
  *
- * @param {Map}   visibleSections Visible targets keyed by id.
- * @param {Array} orderedTargets  Targets in document order.
- * @return {string|null} Active target id, or null when none are visible.
+ * @param {string} value Computed CSS value.
+ * @return {number} Value in pixels.
  */
-const getMostRelevantActiveId = ( visibleSections, orderedTargets ) => {
-	if ( ! visibleSections.size ) {
-		return null;
-	}
+const toPixels = ( value ) => {
+	const parsed = parseFloat( value );
 
+	return Number.isFinite( parsed ) ? parsed : 0;
+};
+
+/**
+ * Compute the reference line of each target, in pixels from the viewport top.
+ *
+ * A click lands the target at its `scroll-margin-top` plus the root's
+ * `scroll-padding-top`, so this is the natural reference line: it accounts for
+ * the admin bar and for any sticky header the theme declares in CSS.
+ *
+ * Read on every refresh rather than cached: theme styles can change these values
+ * after the script has started.
+ *
+ * @param {Array} targets Targets in document order.
+ * @return {number[]} One line per target.
+ */
+const getReferenceLines = ( targets ) => {
+	const scrollingElement =
+		document.scrollingElement || document.documentElement;
+	const scrollPadding = toPixels(
+		window.getComputedStyle( scrollingElement ).scrollPaddingTop
+	);
+
+	return targets.map(
+		( { element } ) =>
+			scrollPadding +
+			toPixels( window.getComputedStyle( element ).scrollMarginTop )
+	);
+};
+
+/**
+ * Whether the page is scrolled to its very bottom.
+ *
+ * @return {boolean} True when no further scrolling down is possible.
+ */
+const isAtPageBottom = () => {
+	const scrollingElement =
+		document.scrollingElement || document.documentElement;
+
+	return (
+		Math.ceil( window.scrollY + window.innerHeight ) >=
+		scrollingElement.scrollHeight - 1
+	);
+};
+
+/**
+ * Pick the active target from the current scroll position.
+ *
+ * The active target is the last one, in document order, whose top has crossed
+ * its reference line. Before the first target, none is active. At the bottom of
+ * the page, the last target visible in the viewport wins, so short final
+ * sections that can never reach the line still get activated.
+ *
+ * @param {Array} targets Targets in document order.
+ * @return {string|null} Active target id, or null before the first target.
+ */
+const getActiveIdFromScroll = ( targets ) => {
+	const lines = getReferenceLines( targets );
+	const atBottom = isAtPageBottom();
 	let activeId = null;
 
-	orderedTargets.forEach( ( { id } ) => {
-		if ( visibleSections.has( id ) ) {
+	targets.forEach( ( { id, element }, index ) => {
+		// Skip hidden targets (display: none): their rect is meaningless.
+		if ( ! element.getClientRects().length ) {
+			return;
+		}
+
+		const { top } = element.getBoundingClientRect();
+
+		if (
+			top <= lines[ index ] + ACTIVATION_TOLERANCE ||
+			( atBottom && top < window.innerHeight )
+		) {
 			activeId = id;
 		}
 	} );
@@ -151,41 +240,75 @@ const initAnchorsList = ( list ) => {
 		return;
 	}
 
-	const visibleSections = new Map();
+	let frameRequested = false;
 
-	// eslint-disable-next-line no-undef -- browser API
-	const observer = new IntersectionObserver(
-		( entries ) => {
-			entries.forEach( ( entry ) => {
-				const targetId = entry.target.id;
+	// While a click-triggered smooth scroll runs, the clicked target stays
+	// active: the anchors crossed on the way must not overwrite it.
+	let isLocked = false;
+	let idleTimer = null;
+	let maxLockTimer = null;
 
-				if ( entry.isIntersecting ) {
-					visibleSections.set( targetId, entry.target );
-				} else {
-					visibleSections.delete( targetId );
-				}
-			} );
+	const refresh = () => {
+		frameRequested = false;
 
-			const activeId = getMostRelevantActiveId(
-				visibleSections,
-				targets
-			);
-
-			if ( activeId ) {
-				updateActiveLink( list, links, activeId );
-			}
-		},
-		{
-			root: null,
-			// Narrow horizontal band near the top of the viewport.
-			rootMargin: '-20% 0px -70% 0px',
-			threshold: 0,
+		if ( isLocked ) {
+			return;
 		}
-	);
 
-	targets.forEach( ( { element } ) => {
-		observer.observe( element );
+		updateActiveLink( list, links, getActiveIdFromScroll( targets ) );
+	};
+
+	const requestRefresh = () => {
+		if ( frameRequested ) {
+			return;
+		}
+
+		frameRequested = true;
+		window.requestAnimationFrame( refresh );
+	};
+
+	// The clicked target is kept until the user scrolls again, even if it
+	// cannot reach the reference line (for instance near the page bottom).
+	const unlock = () => {
+		isLocked = false;
+		window.clearTimeout( idleTimer );
+		window.clearTimeout( maxLockTimer );
+		window.removeEventListener( 'scrollend', unlock );
+	};
+
+	const lock = () => {
+		unlock();
+		isLocked = true;
+		window.addEventListener( 'scrollend', unlock, { once: true } );
+		// Fallbacks: no scroll at all (already at target) or no `scrollend`.
+		idleTimer = window.setTimeout( unlock, SCROLL_IDLE_DELAY * 2 );
+		maxLockTimer = window.setTimeout( unlock, CLICK_LOCK_MAX_DURATION );
+	};
+
+	const onScroll = () => {
+		if ( isLocked ) {
+			window.clearTimeout( idleTimer );
+			idleTimer = window.setTimeout( unlock, SCROLL_IDLE_DELAY );
+			return;
+		}
+
+		requestRefresh();
+	};
+
+	// A manual scroll during the smooth scroll gives control back to the user.
+	const onUserScrollIntent = () => {
+		if ( isLocked ) {
+			unlock();
+			requestRefresh();
+		}
+	};
+
+	window.addEventListener( 'scroll', onScroll, { passive: true } );
+	window.addEventListener( 'wheel', onUserScrollIntent, { passive: true } );
+	window.addEventListener( 'touchstart', onUserScrollIntent, {
+		passive: true,
 	} );
+	window.addEventListener( 'resize', requestRefresh );
 
 	links.forEach( ( link ) => {
 		link.addEventListener( 'click', ( event ) => {
@@ -198,6 +321,9 @@ const initAnchorsList = ( list ) => {
 
 			event.preventDefault();
 
+			updateActiveLink( list, links, targetId );
+			lock();
+
 			targetElement.scrollIntoView( {
 				behavior: 'smooth',
 				block: 'start',
@@ -206,8 +332,6 @@ const initAnchorsList = ( list ) => {
 			if ( window.history?.pushState ) {
 				window.history.pushState( null, '', `#${ targetId }` );
 			}
-
-			updateActiveLink( list, links, targetId );
 		} );
 	} );
 
@@ -215,7 +339,10 @@ const initAnchorsList = ( list ) => {
 
 	if ( hashId && targets.some( ( { id } ) => id === hashId ) ) {
 		updateActiveLink( list, links, hashId );
+		return;
 	}
+
+	requestRefresh();
 };
 
 const init = () => {

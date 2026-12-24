@@ -32,6 +32,19 @@ const SCROLL_IDLE_DELAY = 150;
 const CLICK_LOCK_MAX_DURATION = 2000;
 
 /**
+ * Keys that scroll the page, and so end a click-triggered smooth scroll.
+ */
+const SCROLL_KEYS = [
+	'ArrowUp',
+	'ArrowDown',
+	'PageUp',
+	'PageDown',
+	'Home',
+	'End',
+	' ',
+];
+
+/**
  * Resolve hash targets for every in-page link in a list.
  *
  * @param {NodeList|HTMLAnchorElement[]} links Anchor links.
@@ -173,18 +186,40 @@ const getReferenceLines = ( targets ) => {
 };
 
 /**
- * Whether the page is scrolled to its very bottom.
+ * Whether the page has been scrolled to its very bottom.
  *
- * @return {boolean} True when no further scrolling down is possible.
+ * False on a page that cannot scroll: there, the bottom is also the top, and
+ * the reference line alone decides.
+ *
+ * @return {boolean} True when the page was scrolled and cannot go further down.
  */
 const isAtPageBottom = () => {
 	const scrollingElement =
 		document.scrollingElement || document.documentElement;
 
 	return (
+		window.scrollY > 0 &&
 		Math.ceil( window.scrollY + window.innerHeight ) >=
-		scrollingElement.scrollHeight - 1
+			scrollingElement.scrollHeight - 1
 	);
+};
+
+/**
+ * Whether a clicked target has reached the place a click scrolls it to: its
+ * reference line, or as close as the page allows at its bottom.
+ *
+ * @param {Element} element Target element.
+ * @return {boolean} True when the click scroll has landed on this target.
+ */
+const hasReachedTarget = ( element ) => {
+	const [ line ] = getReferenceLines( [ { element } ] );
+	const { top } = element.getBoundingClientRect();
+
+	if ( Math.abs( top - line ) <= ACTIVATION_TOLERANCE ) {
+		return true;
+	}
+
+	return isAtPageBottom() && top > line && top < window.innerHeight;
 };
 
 /**
@@ -244,14 +279,14 @@ const initAnchorsList = ( list ) => {
 
 	// While a click-triggered smooth scroll runs, the clicked target stays
 	// active: the anchors crossed on the way must not overwrite it.
-	let isLocked = false;
+	let lockedTarget = null;
 	let idleTimer = null;
 	let maxLockTimer = null;
 
 	const refresh = () => {
 		frameRequested = false;
 
-		if ( isLocked ) {
+		if ( lockedTarget ) {
 			return;
 		}
 
@@ -267,28 +302,61 @@ const initAnchorsList = ( list ) => {
 		window.requestAnimationFrame( refresh );
 	};
 
-	// The clicked target is kept until the user scrolls again, even if it
-	// cannot reach the reference line (for instance near the page bottom).
-	const unlock = () => {
-		isLocked = false;
+	const clearLock = () => {
+		lockedTarget = null;
 		window.clearTimeout( idleTimer );
 		window.clearTimeout( maxLockTimer );
-		window.removeEventListener( 'scrollend', unlock );
+		window.removeEventListener( 'scrollend', onScrollEnd );
 	};
 
-	const lock = () => {
-		unlock();
-		isLocked = true;
-		window.addEventListener( 'scrollend', unlock, { once: true } );
+	// When the click scroll has landed, the clicked link is kept until the next
+	// scroll, even if the target cannot reach its line (near the page bottom).
+	// When something else moved the page (keyboard, scrollbar), recompute.
+	const finishClickScroll = () => {
+		if ( ! lockedTarget ) {
+			return;
+		}
+
+		const landed = hasReachedTarget( lockedTarget );
+
+		clearLock();
+
+		if ( ! landed ) {
+			requestRefresh();
+		}
+	};
+
+	// A `scrollend` from a scroll that started before the click can arrive while
+	// the smooth scroll still runs: only trust it once the target is reached.
+	// Otherwise the idle and max-duration timers end the lock.
+	const onScrollEnd = () => {
+		if ( lockedTarget && hasReachedTarget( lockedTarget ) ) {
+			finishClickScroll();
+		}
+	};
+
+	const lock = ( targetElement ) => {
+		clearLock();
+		lockedTarget = targetElement;
+		window.addEventListener( 'scrollend', onScrollEnd );
 		// Fallbacks: no scroll at all (already at target) or no `scrollend`.
-		idleTimer = window.setTimeout( unlock, SCROLL_IDLE_DELAY * 2 );
-		maxLockTimer = window.setTimeout( unlock, CLICK_LOCK_MAX_DURATION );
+		idleTimer = window.setTimeout(
+			finishClickScroll,
+			SCROLL_IDLE_DELAY * 2
+		);
+		maxLockTimer = window.setTimeout(
+			finishClickScroll,
+			CLICK_LOCK_MAX_DURATION
+		);
 	};
 
 	const onScroll = () => {
-		if ( isLocked ) {
+		if ( lockedTarget ) {
 			window.clearTimeout( idleTimer );
-			idleTimer = window.setTimeout( unlock, SCROLL_IDLE_DELAY );
+			idleTimer = window.setTimeout(
+				finishClickScroll,
+				SCROLL_IDLE_DELAY
+			);
 			return;
 		}
 
@@ -297,8 +365,8 @@ const initAnchorsList = ( list ) => {
 
 	// A manual scroll during the smooth scroll gives control back to the user.
 	const onUserScrollIntent = () => {
-		if ( isLocked ) {
-			unlock();
+		if ( lockedTarget ) {
+			clearLock();
 			requestRefresh();
 		}
 	};
@@ -308,7 +376,28 @@ const initAnchorsList = ( list ) => {
 	window.addEventListener( 'touchstart', onUserScrollIntent, {
 		passive: true,
 	} );
+	window.addEventListener( 'keydown', ( event ) => {
+		if ( SCROLL_KEYS.includes( event.key ) ) {
+			onUserScrollIntent();
+		}
+	} );
 	window.addEventListener( 'resize', requestRefresh );
+
+	// Images, fonts, accordions or late styles can move the anchors without any
+	// scroll or resize event. The first notification only reports the initial
+	// size, so it is skipped.
+	if ( 'ResizeObserver' in window ) {
+		let isFirstNotification = true;
+
+		new window.ResizeObserver( () => {
+			if ( isFirstNotification ) {
+				isFirstNotification = false;
+				return;
+			}
+
+			requestRefresh();
+		} ).observe( document.body );
+	}
 
 	links.forEach( ( link ) => {
 		link.addEventListener( 'click', ( event ) => {
@@ -322,7 +411,7 @@ const initAnchorsList = ( list ) => {
 			event.preventDefault();
 
 			updateActiveLink( list, links, targetId );
-			lock();
+			lock( targetElement );
 
 			targetElement.scrollIntoView( {
 				behavior: 'smooth',

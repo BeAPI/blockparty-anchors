@@ -2,6 +2,10 @@
 
 All notable changes to Blockparty Anchors are documented in this file.
 
+## 1.0.4
+
+- Compute the Anchors List active link from the scroll position: one active link at a time, correct when scrolling up and after clicks.
+
 ## 1.0.3
 
 - Add WP-CLI command `migrate-from-anchor-block` to convert legacy `beapi/anchor` and `beapi/anchor-list` blocks to Blockparty Anchors, with `MIGRATION.md` documentation.

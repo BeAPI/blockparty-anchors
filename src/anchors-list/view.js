@@ -290,10 +290,12 @@ const initAnchorsList = ( list ) => {
 	let lockedTarget = null;
 	// After the click scroll has landed, the clicked target is kept, even when
 	// the scroll position would pick another anchor (short sections near the page
-	// bottom), until a user scroll gesture or until the target leaves the screen.
-	// Plain scroll events do not release it: the browser also fires them for
-	// scroll anchoring when content above the viewport changes size.
+	// bottom), until a scroll moves the target on screen or the target leaves
+	// the screen. Scroll anchoring (content above the viewport changing size)
+	// fires scroll events but keeps the target in place, so it keeps the link.
 	let keptTarget = null;
+	// Top of the kept target in the viewport, as last seen without scrolling.
+	let keptTop = 0;
 	let idleTimer = null;
 	let maxLockTimer = null;
 
@@ -316,6 +318,7 @@ const initAnchorsList = ( list ) => {
 				top >= 0 &&
 				top < window.innerHeight
 			) {
+				keptTop = top;
 				return;
 			}
 
@@ -355,6 +358,7 @@ const initAnchorsList = ( list ) => {
 
 		if ( landed ) {
 			keptTarget = target;
+			keptTop = target.getBoundingClientRect().top;
 			return;
 		}
 
@@ -396,18 +400,29 @@ const initAnchorsList = ( list ) => {
 			return;
 		}
 
+		// Whatever moved the page (wheel, touch, keyboard, scrollbar, fragment
+		// link), the kept link is released once its target moves on screen.
+		// Scroll anchoring moves the page but not the target: the link stays.
+		if (
+			keptTarget &&
+			Math.abs( keptTarget.getBoundingClientRect().top - keptTop ) >
+				ACTIVATION_TOLERANCE
+		) {
+			keptTarget = null;
+		}
+
 		requestRefresh();
 	};
 
 	// A user scroll gesture gives control back to the scroll position: it ends
-	// a running click scroll and releases the kept clicked target.
+	// a running click scroll. The kept target is handled in onScroll, from the
+	// actual movement of the page.
 	const onUserScrollIntent = () => {
-		if ( ! lockedTarget && ! keptTarget ) {
+		if ( ! lockedTarget ) {
 			return;
 		}
 
 		clearLock();
-		keptTarget = null;
 		requestRefresh();
 	};
 
@@ -419,12 +434,14 @@ const initAnchorsList = ( list ) => {
 		passive: true,
 	} );
 	window.addEventListener( 'keydown', ( event ) => {
-		// Ignore keys typed in form fields or pressed on buttons.
+		// Ignore keys typed in form fields, and Space on buttons (it activates
+		// them). Arrow, page, Home and End keys still scroll from a button.
 		if (
 			! SCROLL_KEYS.includes( event.key ) ||
 			event.target.closest?.(
-				'input, textarea, select, button, [contenteditable]'
-			)
+				'input, textarea, select, [contenteditable]'
+			) ||
+			( event.key === ' ' && event.target.closest?.( 'button' ) )
 		) {
 			return;
 		}

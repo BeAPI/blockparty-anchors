@@ -290,7 +290,9 @@ const initAnchorsList = ( list ) => {
 	let lockedTarget = null;
 	// After the click scroll has landed, the clicked target is kept, even when
 	// the scroll position would pick another anchor (short sections near the page
-	// bottom), until the user scrolls again or the target leaves the screen.
+	// bottom), until a user scroll gesture or until the target leaves the screen.
+	// Plain scroll events do not release it: the browser also fires them for
+	// scroll anchoring when content above the viewport changes size.
 	let keptTarget = null;
 	let idleTimer = null;
 	let maxLockTimer = null;
@@ -306,8 +308,14 @@ const initAnchorsList = ( list ) => {
 			const { top } = keptTarget.getBoundingClientRect();
 
 			// A layout change (lazy image, font, accordion) keeps the clicked
-			// link as long as its target stays on screen.
-			if ( top >= 0 && top < window.innerHeight ) {
+			// link as long as its target stays on screen. A hidden or removed
+			// target reports an empty rect (top 0): it no longer counts.
+			if (
+				keptTarget.isConnected &&
+				keptTarget.getClientRects().length &&
+				top >= 0 &&
+				top < window.innerHeight
+			) {
 				return;
 			}
 
@@ -388,27 +396,40 @@ const initAnchorsList = ( list ) => {
 			return;
 		}
 
+		requestRefresh();
+	};
+
+	// A user scroll gesture gives control back to the scroll position: it ends
+	// a running click scroll and releases the kept clicked target.
+	const onUserScrollIntent = () => {
+		if ( ! lockedTarget && ! keptTarget ) {
+			return;
+		}
+
+		clearLock();
 		keptTarget = null;
 		requestRefresh();
 	};
 
-	// A manual scroll during the smooth scroll gives control back to the user.
-	const onUserScrollIntent = () => {
-		if ( lockedTarget ) {
-			clearLock();
-			requestRefresh();
-		}
-	};
-
 	window.addEventListener( 'scroll', onScroll, { passive: true } );
 	window.addEventListener( 'wheel', onUserScrollIntent, { passive: true } );
-	window.addEventListener( 'touchstart', onUserScrollIntent, {
+	// `touchmove` rather than `touchstart`: a plain tap must not count as a
+	// scroll gesture.
+	window.addEventListener( 'touchmove', onUserScrollIntent, {
 		passive: true,
 	} );
 	window.addEventListener( 'keydown', ( event ) => {
-		if ( SCROLL_KEYS.includes( event.key ) ) {
-			onUserScrollIntent();
+		// Ignore keys typed in form fields or pressed on buttons.
+		if (
+			! SCROLL_KEYS.includes( event.key ) ||
+			event.target.closest?.(
+				'input, textarea, select, button, [contenteditable]'
+			)
+		) {
+			return;
 		}
+
+		onUserScrollIntent();
 	} );
 	window.addEventListener( 'resize', requestRefresh );
 

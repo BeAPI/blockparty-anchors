@@ -294,13 +294,19 @@ const initAnchorsList = ( list ) => {
 	// the screen. Scroll anchoring (content above the viewport changing size)
 	// fires scroll events but keeps the target in place, so it keeps the link.
 	let keptTarget = null;
-	// Top of the kept target in the viewport, as last seen without scrolling.
+	// Top of the kept target in the viewport when the click landed, updated
+	// only by layout changes: scrolls are measured from it, so a slow scroll
+	// adds up frame after frame instead of being judged one frame at a time.
 	let keptTop = 0;
+	let layoutChanged = false;
 	let idleTimer = null;
 	let maxLockTimer = null;
 
 	const refresh = () => {
+		const isLayoutRefresh = layoutChanged;
+
 		frameRequested = false;
+		layoutChanged = false;
 
 		if ( lockedTarget ) {
 			return;
@@ -318,7 +324,10 @@ const initAnchorsList = ( list ) => {
 				top >= 0 &&
 				top < window.innerHeight
 			) {
-				keptTop = top;
+				if ( isLayoutRefresh ) {
+					keptTop = top;
+				}
+
 				return;
 			}
 
@@ -448,7 +457,12 @@ const initAnchorsList = ( list ) => {
 
 		onUserScrollIntent();
 	} );
-	window.addEventListener( 'resize', requestRefresh );
+	const onLayoutChange = () => {
+		layoutChanged = true;
+		requestRefresh();
+	};
+
+	window.addEventListener( 'resize', onLayoutChange );
 
 	// Images, fonts, accordions or late styles can move the anchors without any
 	// scroll or resize event. The first notification only reports the initial
@@ -462,7 +476,7 @@ const initAnchorsList = ( list ) => {
 				return;
 			}
 
-			requestRefresh();
+			onLayoutChange();
 		} ).observe( document.body );
 	}
 

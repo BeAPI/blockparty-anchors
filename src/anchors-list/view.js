@@ -186,6 +186,22 @@ const getReferenceLines = ( targets ) => {
 };
 
 /**
+ * Whether the page cannot scroll any further down, including a page that
+ * cannot scroll at all.
+ *
+ * @return {boolean} True when no further scrolling down is possible.
+ */
+const isScrolledToEnd = () => {
+	const scrollingElement =
+		document.scrollingElement || document.documentElement;
+
+	return (
+		Math.ceil( window.scrollY + window.innerHeight ) >=
+		scrollingElement.scrollHeight - 1
+	);
+};
+
+/**
  * Whether the page has been scrolled to its very bottom.
  *
  * False on a page that cannot scroll: there, the bottom is also the top, and
@@ -193,20 +209,12 @@ const getReferenceLines = ( targets ) => {
  *
  * @return {boolean} True when the page was scrolled and cannot go further down.
  */
-const isAtPageBottom = () => {
-	const scrollingElement =
-		document.scrollingElement || document.documentElement;
-
-	return (
-		window.scrollY > 0 &&
-		Math.ceil( window.scrollY + window.innerHeight ) >=
-			scrollingElement.scrollHeight - 1
-	);
-};
+const isAtPageBottom = () => window.scrollY > 0 && isScrolledToEnd();
 
 /**
  * Whether a clicked target has reached the place a click scrolls it to: its
- * reference line, or as close as the page allows at its bottom.
+ * reference line, or as close as the page allows when it cannot scroll further
+ * (at its bottom, or on a page that cannot scroll at all).
  *
  * @param {Element} element Target element.
  * @return {boolean} True when the click scroll has landed on this target.
@@ -219,7 +227,7 @@ const hasReachedTarget = ( element ) => {
 		return true;
 	}
 
-	return isAtPageBottom() && top > line && top < window.innerHeight;
+	return isScrolledToEnd() && top > line && top < window.innerHeight;
 };
 
 /**
@@ -280,6 +288,10 @@ const initAnchorsList = ( list ) => {
 	// While a click-triggered smooth scroll runs, the clicked target stays
 	// active: the anchors crossed on the way must not overwrite it.
 	let lockedTarget = null;
+	// After the click scroll has landed, the clicked target is kept, even when
+	// the scroll position would pick another anchor (short sections near the page
+	// bottom), until the user scrolls again or the target leaves the screen.
+	let keptTarget = null;
 	let idleTimer = null;
 	let maxLockTimer = null;
 
@@ -288,6 +300,18 @@ const initAnchorsList = ( list ) => {
 
 		if ( lockedTarget ) {
 			return;
+		}
+
+		if ( keptTarget ) {
+			const { top } = keptTarget.getBoundingClientRect();
+
+			// A layout change (lazy image, font, accordion) keeps the clicked
+			// link as long as its target stays on screen.
+			if ( top >= 0 && top < window.innerHeight ) {
+				return;
+			}
+
+			keptTarget = null;
 		}
 
 		updateActiveLink( list, links, getActiveIdFromScroll( targets ) );
@@ -309,21 +333,24 @@ const initAnchorsList = ( list ) => {
 		window.removeEventListener( 'scrollend', onScrollEnd );
 	};
 
-	// When the click scroll has landed, the clicked link is kept until the next
-	// scroll, even if the target cannot reach its line (near the page bottom).
+	// When the click scroll has landed, keep the clicked link (see keptTarget).
 	// When something else moved the page (keyboard, scrollbar), recompute.
 	const finishClickScroll = () => {
 		if ( ! lockedTarget ) {
 			return;
 		}
 
-		const landed = hasReachedTarget( lockedTarget );
+		const target = lockedTarget;
+		const landed = hasReachedTarget( target );
 
 		clearLock();
 
-		if ( ! landed ) {
-			requestRefresh();
+		if ( landed ) {
+			keptTarget = target;
+			return;
 		}
+
+		requestRefresh();
 	};
 
 	// A `scrollend` from a scroll that started before the click can arrive while
@@ -337,6 +364,7 @@ const initAnchorsList = ( list ) => {
 
 	const lock = ( targetElement ) => {
 		clearLock();
+		keptTarget = null;
 		lockedTarget = targetElement;
 		window.addEventListener( 'scrollend', onScrollEnd );
 		// Fallbacks: no scroll at all (already at target) or no `scrollend`.
@@ -360,6 +388,7 @@ const initAnchorsList = ( list ) => {
 			return;
 		}
 
+		keptTarget = null;
 		requestRefresh();
 	};
 
